@@ -162,6 +162,10 @@ namespace esphome
         void set_zone_power_state_sensor(sensor::Sensor *sensor) { this->zone_power_state_sensor_ = sensor; }
         void set_zone_design_load_sensor(sensor::Sensor *sensor) { this->zone_design_load_sensor_ = sensor; }
         void set_odu_total_load_sensor(sensor::Sensor *sensor) { this->odu_total_load_sensor_ = sensor; }
+        void set_reported_target_temperature_sensor(sensor::Sensor *sensor) { this->reported_target_temperature_sensor_ = sensor; }
+        void set_precise_room_temperature_sensor(sensor::Sensor *sensor) { this->precise_room_temperature_sensor_ = sensor; }
+        void set_equipment_signature_sensor(sensor::Sensor *sensor) { this->equipment_signature_sensor_ = sensor; }
+        void set_pipe_decoder_coverage_sensor(sensor::Sensor *sensor) { this->pipe_decoder_coverage_sensor_ = sensor; }
         virtual esphome::climate::ClimateTraits traits() override;
         virtual void control(const esphome::climate::ClimateCall &call) override;
         
@@ -206,11 +210,17 @@ namespace esphome
         sensor::Sensor *pipe_in_sensor_{nullptr};
         sensor::Sensor *pipe_out_sensor_{nullptr};
         sensor::Sensor *error_code_sensor_{nullptr};            // Byte 5 - Error code (0=OK, others=service codes)
-        sensor::Sensor *zone_active_load_sensor_{nullptr};      // Byte 11 - LonWorks nvoLoadEstimate
-        sensor::Sensor *zone_power_state_sensor_{nullptr};      // Byte 12 - LonWorks nvoOnOff
+        sensor::Sensor *zone_active_load_sensor_{nullptr};      // Bytes 11/12 - EEV position (little endian)
+        sensor::Sensor *zone_power_state_sensor_{nullptr};      // Legacy raw EEV upper byte; NOT on/off state
         sensor::Sensor *zone_design_load_sensor_{nullptr};      // Byte 13 - LonWorks nciRatedCapacity
-        sensor::Sensor *odu_total_load_sensor_{nullptr};        // Byte 14 - LonWorks nvoThermalLoad
+        sensor::Sensor *odu_total_load_sensor_{nullptr};        // Shared ODU raw value; exact semantics unresolved
         
+        // Read-only telemetry. These do not change the writable climate state.
+        sensor::Sensor *reported_target_temperature_sensor_{nullptr};
+        sensor::Sensor *precise_room_temperature_sensor_{nullptr};
+        sensor::Sensor *equipment_signature_sensor_{nullptr};
+        sensor::Sensor *pipe_decoder_coverage_sensor_{nullptr};
+
         // Timer components
         TimerDurationNumber *timer_duration_number_{nullptr};
         sensor::Sensor *timer_remaining_sensor_{nullptr};
