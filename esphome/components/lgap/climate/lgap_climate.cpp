@@ -3,6 +3,7 @@
 
 #include "../lgap.h"
 #include "lgap_climate.h"
+#include "lgap_telemetry.h"
 
 // LG LGAP Protocol Reference
 // ============================
@@ -44,27 +45,15 @@
 //   0 = NO_CHANGE, 1 = LOW, 2 = MEDIUM, 3 = HIGH, 4 = AUTO
 //   5 = SLOW (quiet), 6 = POWER/TURBO, 7 = SLOW+POWER (rare)
 //
-// Target Temp (message[7] lower nibble):
-//   0-15 → Indoor set temp = value + 15°C (16-30°C range)
-//
-// Room Temp (message[8]):
-//   0-255 raw → Temp(°C) = (192 - raw) / 3
-//
-// Pipe Temps (message[9], message[10]):
-//   Same formula as room temp: Temp(°C) = (192 - raw) / 3
-//
-// Zone Active Load (message[11]):
-//   0-255, typical idle: 204, under load: 80-220
-//   LOWER value = HIGHER active load (inverse)
-//
-// Zone Power State (message[12]):
-//   0 = RUNNING/ON, 1 = OFF/IDLE
-//
-// Zone Design Load (message[13]):
-//   Constant per IDU design capacity (e.g., 9, 12, 24)
-//
-// ODU Total Load (message[14]):
-//   ~Sum of design loads of ON zones, smoothed (0-255)
+// Target Temp (RX7 low nibble): integer base, RX1 bit7 adds 0.5 C.
+//   Half-degree reception verified; transmit encoding not established.
+// Room Temp (RX8): legacy climate conversion retained; separate empirical
+//   room-temperature sensor uses validated raw range 123..158.
+// Pipe Temps (RX9, RX10): empirically validated nonlinear lookup.
+// EEV position (RX11, RX12): little-endian 16-bit pulse count.
+//   Legacy Power State sensor still exposes RX12 for compatibility only.
+// IDU capacity (RX13): equipment-specific nominal index.
+// Shared ODU value (RX14): capacity-related correlation, not verified Hz.
 
 namespace esphome
 {
@@ -267,11 +256,9 @@ namespace esphome
     static const uint8_t MIN_TEMPERATURE_NON_HEAT = 18;  // 18°C minimum for cool/dry/fan/auto modes
     static const uint8_t MAX_TEMPERATURE = 30;  // Maximum is 30°C for all modes
 
-    // Approximate LG pipe temperature mapping in °C.
-    // This is consistent with the room-sensor mapping and gives realistic values.
-    // Same formula as room temp: Temp(°C) = (192 - raw) / 3
+    // Validated empirical lookup, with explicit legacy fallback for unknown bytes.
     inline float lgap_raw_to_pipe_temp(uint8_t raw) {
-      return float(192 - raw) / 3.0f;
+      return telemetry::pipe_temperature(raw);
     }
 
     void LGAPHVACClimate::dump_config()
@@ -1025,9 +1012,18 @@ namespace esphome
         }
       }
 
-      // Extract and decode pipe temperatures (message[9] = Pipe-In, message[10] = Pipe-Out)
-      // Using the same LG temperature mapping as room temp: Temp(°C) = (192 - raw) / 3
-      // These represent the refrigerant line temperatures for this zone
+      // Read-only diagnostics are independent of control locks and write cooldown.
+      // Do not change the integer-only transmit setpoint or climate action logic.
+      if (this->reported_target_temperature_sensor_ != nullptr)
+        this->reported_target_temperature_sensor_->publish_state(telemetry::reported_target(message[1], message[7]));
+      if (this->precise_room_temperature_sensor_ != nullptr)
+        this->precise_room_temperature_sensor_->publish_state(telemetry::room_temperature(message[8]));
+      if (this->equipment_signature_sensor_ != nullptr)
+        this->equipment_signature_sensor_->publish_state(message[3]);
+      if (this->pipe_decoder_coverage_sensor_ != nullptr)
+        this->pipe_decoder_coverage_sensor_->publish_state(telemetry::pipe_coverage(message[9], message[10]));
+
+      // Refrigerant line temperatures use a separate nonlinear lookup.
       uint8_t raw_pipe_in = message[9];
       uint8_t raw_pipe_out = message[10];
       
@@ -1049,57 +1045,26 @@ namespace esphome
       ESP_LOGD(TAG, "Pipe temps - In: %.1f°C (raw: %d), Out: %.1f°C (raw: %d)", 
                pipe_in_temp_c, raw_pipe_in, pipe_out_temp_c, raw_pipe_out);
 
-      // LG LGAP Protocol - LonWorks-aligned load management bytes
-      // These bytes match LG's PI485→LonWorks gateway mappings used in commercial BMS
-      // 
-      // Message structure (16 bytes):
-      //   0: 0x10 (frame marker)
-      //   1: power state + flags
-      //   2: request ID
-      //   3: (reserved/unknown)
-      //   4: zone number
-      //   5: (reserved/unknown)
-      //   6: mode + swing + fan
-      //   7: target temp
-      //   8: room temp
-      //   9: pipe-in temp
-      //   10: pipe-out temp
-      //   11: Zone Active Load (LonWorks: nvoLoadEstimate/nvoUnitLoad)
-      //   12: Zone Power State (LonWorks: nvoOnOff) - 0=ON, 1=OFF
-      //   13: Zone Design Load (LonWorks: nciRatedCapacity) - fixed design weight
-      //   14: ODU Total Load (LonWorks: nvoThermalLoad) - compressor load
-      //   15: checksum
-      
-      // Byte 11: Zone Active Load (LonWorks: nvoLoadEstimate / nvoUnitLoad)
-      uint8_t zone_active_load = message[11];
+      // EEV pulses are a 16-bit little-endian count, not an 8-bit load.
+      const uint16_t eev_pulses = telemetry::eev_position(message[11], message[12]);
       if (this->zone_active_load_sensor_ != nullptr)
-      {
-        this->zone_active_load_sensor_->publish_state(zone_active_load);
-      }
-      
-      // Byte 12: Zone Power State Flag (LonWorks: nvoOnOff)
-      uint8_t zone_power_state = message[12];
+        this->zone_active_load_sensor_->publish_state(eev_pulses);
+
+      // Preserve the legacy raw sensor value and name so existing HA entity
+      // references remain intact. Despite its name, this is the EEV upper byte.
       if (this->zone_power_state_sensor_ != nullptr)
-      {
-        this->zone_power_state_sensor_->publish_state(zone_power_state);
-      }
-      
-      // Byte 13: Zone Design Load Index (LonWorks: nciRatedCapacity)
-      uint8_t zone_design_load = message[13];
+        this->zone_power_state_sensor_->publish_state(message[12]);
+
       if (this->zone_design_load_sensor_ != nullptr)
-      {
-        this->zone_design_load_sensor_->publish_state(zone_design_load);
-      }
-      
-      // Byte 14: ODU Total Load Index (LonWorks: nvoThermalLoad / nvoOduLoadFactor)
-      uint8_t odu_total_load = message[14];
+        this->zone_design_load_sensor_->publish_state(message[13]);
+
+      // Preserve RX14 unchanged while its exact physical meaning is investigated.
       if (this->odu_total_load_sensor_ != nullptr)
-      {
-        this->odu_total_load_sensor_->publish_state(odu_total_load);
-      }
-      
-      ESP_LOGD(TAG, "LonWorks Load - Active: %d, Power: %d, Design: %d, ODU: %d", 
-               zone_active_load, zone_power_state, zone_design_load, odu_total_load);
+        this->odu_total_load_sensor_->publish_state(message[14]);
+
+      ESP_LOGD(TAG, "Telemetry - EEV: %u, EEV high byte: %u, IDU capacity: %u, ODU raw: %u",
+               static_cast<unsigned>(eev_pulses), static_cast<unsigned>(message[12]),
+               static_cast<unsigned>(message[13]), static_cast<unsigned>(message[14]));
 
       // Determine climate action based on mode and temperature
       climate::ClimateAction new_action = climate::CLIMATE_ACTION_OFF;
