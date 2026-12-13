@@ -44,6 +44,10 @@ CONF_ZONE_ACTIVE_LOAD_SENSOR = "zone_active_load_sensor"
 CONF_ZONE_POWER_STATE_SENSOR = "zone_power_state_sensor"
 CONF_ZONE_DESIGN_LOAD_SENSOR = "zone_design_load_sensor"
 CONF_ODU_TOTAL_LOAD_SENSOR = "odu_total_load_sensor"
+CONF_REPORTED_TARGET_TEMPERATURE_SENSOR = "reported_target_temperature_sensor"
+CONF_PRECISE_ROOM_TEMPERATURE_SENSOR = "precise_room_temperature_sensor"
+CONF_EQUIPMENT_SIGNATURE_SENSOR = "equipment_signature_sensor"
+CONF_PIPE_DECODER_COVERAGE_SENSOR = "pipe_decoder_coverage_sensor"
 CONF_SLEEP_TIMER = "sleep_timer"
 CONF_TIMER_REMAINING = "timer_remaining"
 CONF_CONTROL_LOCK = "control_lock"
@@ -95,6 +99,28 @@ CONFIG_SCHEMA = climate.climate_schema(
         cv.Optional(CONF_ODU_TOTAL_LOAD_SENSOR): sensor.sensor_schema(
             accuracy_decimals=0,
             state_class=STATE_CLASS_MEASUREMENT,
+        ),
+        cv.Optional(CONF_REPORTED_TARGET_TEMPERATURE_SENSOR): sensor.sensor_schema(
+            unit_of_measurement=UNIT_CELSIUS,
+            accuracy_decimals=1,
+            device_class=DEVICE_CLASS_TEMPERATURE,
+            state_class=STATE_CLASS_MEASUREMENT,
+            entity_category="diagnostic",
+        ),
+        cv.Optional(CONF_PRECISE_ROOM_TEMPERATURE_SENSOR): sensor.sensor_schema(
+            unit_of_measurement=UNIT_CELSIUS,
+            accuracy_decimals=1,
+            device_class=DEVICE_CLASS_TEMPERATURE,
+            state_class=STATE_CLASS_MEASUREMENT,
+            entity_category="diagnostic",
+        ),
+        cv.Optional(CONF_EQUIPMENT_SIGNATURE_SENSOR): sensor.sensor_schema(
+            accuracy_decimals=0,
+            entity_category="diagnostic",
+        ),
+        cv.Optional(CONF_PIPE_DECODER_COVERAGE_SENSOR): sensor.sensor_schema(
+            accuracy_decimals=0,
+            entity_category="diagnostic",
         ),
         cv.Optional(CONF_SLEEP_TIMER): number.number_schema(
             TimerDurationNumber,
@@ -263,8 +289,9 @@ async def to_code(config):
         sens = await sensor.new_sensor(_lgap_inherit_device_id(config, sens_config))
         cg.add(var.set_error_code_sensor(sens))
     
-    # Auto-generate LonWorks-aligned load sensors
-    # These track bytes in the 16-byte LGAP message matching LG's PI485→LonWorks mappings
+    # Keep legacy sensor names and IDs for compatibility. EEV Pulses is now
+    # the full 16-bit count; Power State remains the raw EEV upper byte.
+    # ODU Compressor Frequency remains the unchanged RX14 value pending research.
     lonworks_load_sensors = [
         (CONF_ZONE_ACTIVE_LOAD_SENSOR, "set_zone_active_load_sensor", "zone_active_load", "EEV Pulses"),
         (CONF_ZONE_POWER_STATE_SENSOR, "set_zone_power_state_sensor", "zone_power_state", "Power State"),
@@ -302,6 +329,31 @@ async def to_code(config):
             sens = await sensor.new_sensor(_lgap_inherit_device_id(config, sensor_config))
             cg.add(getattr(var, setter_method)(sens))
     
+    # Additional read-only telemetry, grouped under the climate sub-device.
+    diagnostic_sensors = [
+        (CONF_REPORTED_TARGET_TEMPERATURE_SENSOR, "set_reported_target_temperature_sensor", "reported_target_temperature", "Reported Target Temperature", True),
+        (CONF_PRECISE_ROOM_TEMPERATURE_SENSOR, "set_precise_room_temperature_sensor", "precise_room_temperature", "Precise Room Temperature", True),
+        (CONF_EQUIPMENT_SIGNATURE_SENSOR, "set_equipment_signature_sensor", "equipment_signature", "Equipment Signature", False),
+        (CONF_PIPE_DECODER_COVERAGE_SENSOR, "set_pipe_decoder_coverage_sensor", "pipe_decoder_coverage", "Pipe Decoder Coverage", False),
+    ]
+    from esphome.core import ID
+    climate_id = config[CONF_ID].id
+    for conf_key, setter_method, id_suffix, name_suffix, is_temperature in diagnostic_sensors:
+        if conf_key in config:
+            diagnostic_config = config[conf_key]
+        else:
+            kwargs = dict(accuracy_decimals=1 if is_temperature else 0, entity_category="diagnostic")
+            if is_temperature:
+                kwargs.update(unit_of_measurement=UNIT_CELSIUS,
+                              device_class=DEVICE_CLASS_TEMPERATURE,
+                              state_class=STATE_CLASS_MEASUREMENT)
+            diagnostic_config = sensor.sensor_schema(**kwargs)({
+                CONF_ID: ID(f"{climate_id}_{id_suffix}", is_manual=False, type=sensor.Sensor),
+                CONF_NAME: f"{config.get(CONF_NAME, climate_id.replace('_', ' ').title())} {name_suffix}",
+            })
+        sens = await sensor.new_sensor(_lgap_inherit_device_id(config, diagnostic_config))
+        cg.add(getattr(var, setter_method)(sens))
+
     # Sleep timer - auto-generate if not explicitly configured
     # Automatic timer: set minutes to start, set to 0 to cancel
     if CONF_SLEEP_TIMER in config:
